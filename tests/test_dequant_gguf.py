@@ -10,20 +10,11 @@ import numpy as np
 import pytest
 import torch
 
-
-def get_device():
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
-
-
-def skip_if_no_mps():
-    if get_device().type == "cpu":
-        pytest.skip("Metal kernel requires MPS device")
+from conftest import get_device, skip_if_no_metal
 
 
 def import_dequant_gguf():
-    skip_if_no_mps()
+    skip_if_no_metal()
     import dequant_gguf
     return dequant_gguf
 
@@ -393,7 +384,7 @@ def ref_dequant_q4_k(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
 class TestQ4_0Dequant:
     def test_basic_identity(self):
         device = get_device()
-        skip_if_no_mps()
+        skip_if_no_metal()
         import dequant_gguf
         num_rows, num_cols = 2, 64
         values = np.tile(np.arange(-7, 9, dtype=np.float32), num_rows * num_cols // 16)
@@ -404,7 +395,7 @@ class TestQ4_0Dequant:
         np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.01, rtol=0.01)
 
     def test_random_values(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 4, 128
         values = np.random.RandomState(42).randn(num_rows, num_cols).astype(np.float32) * 2.0
         raw = pack_q4_0_blocks(values)
@@ -416,7 +407,7 @@ class TestQ4_0Dequant:
 @pytest.mark.kernels_ci
 class TestQ8_0Dequant:
     def test_basic_identity(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 2, 64
         values = np.tile(np.arange(-10, 22, dtype=np.float32), num_rows * num_cols // 32)
         values = values[:num_rows * num_cols].reshape(num_rows, num_cols)
@@ -426,7 +417,7 @@ class TestQ8_0Dequant:
         np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.01, rtol=0.01)
 
     def test_random_values(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 4, 128
         values = np.random.RandomState(123).randn(num_rows, num_cols).astype(np.float32) * 5.0
         raw = pack_q8_0_blocks(values)
@@ -438,7 +429,7 @@ class TestQ8_0Dequant:
 @pytest.mark.kernels_ci
 class TestQ4_KDequant:
     def test_basic_identity(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 1, 256
         values = (np.arange(256, dtype=np.float32) % 16) * 0.1
         values = values.reshape(num_rows, num_cols)
@@ -448,7 +439,7 @@ class TestQ4_KDequant:
         np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.02, rtol=0.02)
 
     def test_larger_matrix(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 4, 512
         values = np.random.RandomState(99).uniform(0, 1.5, (num_rows, num_cols)).astype(np.float32)
         raw = pack_q4_k_blocks(values)
@@ -464,7 +455,7 @@ class TestQ4_KDequant:
 @pytest.mark.kernels_ci
 class TestQ4_1Dequant:
     def test_basic(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 2, 64
         values = np.random.RandomState(10).uniform(0, 5, (num_rows, num_cols)).astype(np.float32)
         raw = pack_q4_1_blocks(values)
@@ -473,7 +464,7 @@ class TestQ4_1Dequant:
         np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
 
     def test_random(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 4, 128
         values = np.random.RandomState(20).uniform(-3, 3, (num_rows, num_cols)).astype(np.float32)
         raw = pack_q4_1_blocks(values)
@@ -485,7 +476,7 @@ class TestQ4_1Dequant:
 @pytest.mark.kernels_ci
 class TestQ5_0Dequant:
     def test_basic(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 2, 64
         values = np.random.RandomState(30).randn(num_rows, num_cols).astype(np.float32) * 2.0
         raw = pack_q5_0_blocks(values)
@@ -494,7 +485,7 @@ class TestQ5_0Dequant:
         np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
 
     def test_random(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 4, 128
         values = np.random.RandomState(40).randn(num_rows, num_cols).astype(np.float32) * 3.0
         raw = pack_q5_0_blocks(values)
@@ -506,7 +497,7 @@ class TestQ5_0Dequant:
 @pytest.mark.kernels_ci
 class TestQ5_1Dequant:
     def test_basic(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 2, 64
         values = np.random.RandomState(50).uniform(0, 5, (num_rows, num_cols)).astype(np.float32)
         raw = pack_q5_1_blocks(values)
@@ -515,7 +506,7 @@ class TestQ5_1Dequant:
         np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
 
     def test_random(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         num_rows, num_cols = 4, 128
         values = np.random.RandomState(60).uniform(-5, 5, (num_rows, num_cols)).astype(np.float32)
         raw = pack_q5_1_blocks(values)
@@ -536,7 +527,7 @@ class TestGGUFDequantAgainstGGUFLib:
     """Compare Metal kernel output against the gguf Python library's dequantize."""
 
     def test_q4_0_vs_gguf_lib(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows, num_cols = 4, 128
         raw = pack_q4_0_blocks(np.random.RandomState(77).randn(num_rows, num_cols).astype(np.float32))
@@ -545,7 +536,7 @@ class TestGGUFDequantAgainstGGUFLib:
         np.testing.assert_allclose(result, ref, atol=0.01, rtol=0.01)
 
     def test_q4_1_vs_gguf_lib(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows, num_cols = 4, 128
         raw = pack_q4_1_blocks(np.random.RandomState(78).uniform(-3, 3, (num_rows, num_cols)).astype(np.float32))
@@ -554,7 +545,7 @@ class TestGGUFDequantAgainstGGUFLib:
         np.testing.assert_allclose(result, ref, atol=0.05, rtol=0.05)
 
     def test_q5_0_vs_gguf_lib(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows, num_cols = 4, 128
         raw = pack_q5_0_blocks(np.random.RandomState(79).randn(num_rows, num_cols).astype(np.float32) * 2)
@@ -563,7 +554,7 @@ class TestGGUFDequantAgainstGGUFLib:
         np.testing.assert_allclose(result, ref, atol=0.05, rtol=0.05)
 
     def test_q5_1_vs_gguf_lib(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows, num_cols = 4, 128
         raw = pack_q5_1_blocks(np.random.RandomState(80).uniform(-3, 3, (num_rows, num_cols)).astype(np.float32))
@@ -572,7 +563,7 @@ class TestGGUFDequantAgainstGGUFLib:
         np.testing.assert_allclose(result, ref, atol=0.05, rtol=0.05)
 
     def test_q8_0_vs_gguf_lib(self):
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows, num_cols = 4, 128
         raw = pack_q8_0_blocks(np.random.RandomState(88).randn(num_rows, num_cols).astype(np.float32) * 3)
@@ -582,7 +573,7 @@ class TestGGUFDequantAgainstGGUFLib:
 
     def test_q2_k_vs_gguf_lib(self):
         """Q2_K: Metal vs gguf lib with random packed bytes."""
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows = 4
         blocks_per_row = 2
@@ -597,7 +588,7 @@ class TestGGUFDequantAgainstGGUFLib:
 
     def test_q3_k_vs_gguf_lib(self):
         """Q3_K: Metal vs gguf lib with random packed bytes."""
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows = 4
         blocks_per_row = 2
@@ -612,7 +603,7 @@ class TestGGUFDequantAgainstGGUFLib:
 
     def test_q4_k_vs_gguf_lib(self):
         """Q4_K: Metal vs gguf lib with random packed bytes."""
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows = 4
         blocks_per_row = 2
@@ -627,7 +618,7 @@ class TestGGUFDequantAgainstGGUFLib:
 
     def test_q5_k_vs_gguf_lib(self):
         """Q5_K: Metal vs gguf lib with random packed bytes."""
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows = 4
         blocks_per_row = 2
@@ -642,7 +633,7 @@ class TestGGUFDequantAgainstGGUFLib:
 
     def test_q6_k_vs_gguf_lib(self):
         """Q6_K: Metal vs gguf lib with random packed bytes."""
-        skip_if_no_mps()
+        skip_if_no_metal()
         GGMLType, _ = import_gguf_lib()
         num_rows = 4
         blocks_per_row = 2
