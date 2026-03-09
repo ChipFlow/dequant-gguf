@@ -1,0 +1,17 @@
+[general]
+name = "dequant-gguf"
+backends = ["metal"]
+
+[torch]
+src = [
+  "torch-ext/torch_binding.cpp",
+  "torch-ext/torch_binding.h",
+]
+
+[kernel.dequant_gguf_metal]
+backend = "metal"
+src = [
+  "dequant-gguf-metal/dequant_gguf.mm",
+  "dequant-gguf-metal/dequant_gguf.metal",
+]
+depends = ["torch"]
