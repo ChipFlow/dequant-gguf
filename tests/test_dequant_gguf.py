@@ -23,35 +23,35 @@ def pack_q4_0_blocks(values: np.ndarray) -> bytes:
     """Pack float values into Q4_0 blocks.
 
     Each block: half d (2B) + uint8_t qs[16] (16B) = 18B for 32 values.
-    Quantization: nibble = clamp(round(v / d) + 8, 0, 15)
+    Element layout (split, matching CUDA/Metal):
+      Elements 0..15 → low nibbles of qs[0..15]
+      Elements 16..31 → high nibbles of qs[0..15]
     Dequantization: v = d * (nibble - 8)
     """
     assert values.shape[-1] % 32 == 0
     flat = values.reshape(-1, 32)
     raw = bytearray()
     for block_vals in flat:
-        # Compute scale from range
         amax = np.max(np.abs(block_vals))
         d = amax / 7.0 if amax > 0 else 1.0
         d_half = np.float16(d)
 
-        # Quantize: nibble = round(v / d) + 8, clamped to [0, 15]
+        # Quantize all 32 values
         quantized = np.clip(np.round(block_vals / float(d_half)) + 8, 0, 15).astype(np.uint8)
 
-        # Pack d as half
         raw += struct.pack("<e", float(d_half))
 
-        # Pack 32 nibbles into 16 bytes (low nibble = even index, high nibble = odd)
+        # Pack: qs[i] = low_nibble(element i) | high_nibble(element i+16) << 4
         for i in range(16):
-            low = quantized[2 * i]
-            high = quantized[2 * i + 1]
+            low = quantized[i]       # element i → low nibble
+            high = quantized[i + 16]  # element i+16 → high nibble
             raw += struct.pack("B", (low & 0xF) | ((high & 0xF) << 4))
 
     return bytes(raw)
 
 
 def ref_dequant_q4_0(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
-    """Reference Q4_0 dequantization."""
+    """Reference Q4_0 dequantization (split nibble layout)."""
     blocks_per_row = num_cols // 32
     output = np.zeros((num_rows, num_cols), dtype=np.float16)
 
@@ -62,11 +62,10 @@ def ref_dequant_q4_0(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
             qs = np.frombuffer(raw[offset + 2:offset + 18], dtype=np.uint8)
 
             for i in range(32):
-                byte_idx = i // 2
-                if i % 2 == 0:
-                    nibble = qs[byte_idx] & 0xF
+                if i < 16:
+                    nibble = qs[i] & 0xF        # low nibble
                 else:
-                    nibble = (qs[byte_idx] >> 4) & 0xF
+                    nibble = (qs[i - 16] >> 4) & 0xF  # high nibble
                 col = b * 32 + i
                 output[row, col] = np.float16(d) * np.float16(int(nibble) - 8)
 

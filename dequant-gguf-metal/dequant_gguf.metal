@@ -17,7 +17,9 @@ constant uint TYPE_SIZE_Q4_K  = 144;
 
 // ── Q4_0 ──
 // block_q4_0 { half d; uint8_t qs[16]; }
-// qs packs 2 nibbles/byte: low nibble = element 2*i, high nibble = element 2*i+1
+// Element layout (from CUDA dequantize_block with qk=32, qr=2):
+//   Elements 0..15 come from LOW nibbles of qs[0..15]
+//   Elements 16..31 come from HIGH nibbles of qs[0..15]
 // value = d * (nibble - 8)
 kernel void dequantize_q4_0(
     device const uchar *data   [[buffer(0)]],
@@ -32,27 +34,20 @@ kernel void dequantize_q4_0(
     uint row = gid / num_cols;
     uint col = gid % num_cols;
 
-    // Each block produces 32 values
     uint block_in_row = col / BLOCK_SIZE_Q4_0;
     uint elem_in_block = col % BLOCK_SIZE_Q4_0;
-
-    // Calculate number of blocks per row
     uint blocks_per_row = num_cols / BLOCK_SIZE_Q4_0;
 
-    // Pointer to this block's raw bytes
     device const uchar *block = data + (row * blocks_per_row + block_in_row) * TYPE_SIZE_Q4_0;
 
-    // First 2 bytes: half d (scale)
     half d = *((device const half *)block);
 
-    // Bytes 2..17: qs[16], each byte has 2 nibbles
-    uint byte_idx = elem_in_block / 2;
-    uchar qbyte = block[2 + byte_idx];
+    // Split layout: first 16 elements = low nibbles, next 16 = high nibbles
     uint nibble;
-    if (elem_in_block % 2 == 0) {
-        nibble = qbyte & 0xF;        // low nibble
+    if (elem_in_block < 16) {
+        nibble = block[2 + elem_in_block] & 0xF;
     } else {
-        nibble = (qbyte >> 4) & 0xF;  // high nibble
+        nibble = (block[2 + elem_in_block - 16] >> 4) & 0xF;
     }
 
     output[gid] = d * (half(nibble) - half(8));
