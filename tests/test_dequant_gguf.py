@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from conftest import get_device, skip_if_no_metal
+from helpers import get_device, skip_if_no_metal
 
 
 def import_dequant_gguf():
