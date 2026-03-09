@@ -17,17 +17,56 @@ def get_device():
     return torch.device("cpu")
 
 
+def skip_if_no_mps():
+    if get_device().type == "cpu":
+        pytest.skip("Metal kernel requires MPS device")
+
+
+def import_dequant_gguf():
+    skip_if_no_mps()
+    import dequant_gguf
+    return dequant_gguf
+
+
+def import_gguf_lib():
+    try:
+        from gguf import GGMLQuantizationType, dequantize
+        return GGMLQuantizationType, dequantize
+    except ImportError:
+        pytest.skip("gguf library not installed")
+
+
+def metal_dequant(raw: bytes, quant_type: int, num_rows: int, num_cols: int):
+    """Run Metal kernel on raw packed bytes."""
+    dq = import_dequant_gguf()
+    device = get_device()
+    W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
+                     dtype=torch.int8, device=device)
+    W = W.reshape(num_rows, -1)
+    result = dq.dequantize_gguf(W, quant_type, num_rows, num_cols)
+    return result.cpu().to(torch.float32).numpy()
+
+
+def gguf_lib_dequant(raw: bytes, ggml_type, num_rows: int, type_size: int):
+    """Run gguf library dequantize on raw packed bytes."""
+    _, dequantize = import_gguf_lib()
+    raw_np = np.frombuffer(raw, dtype=np.uint8)
+    blocks_per_row = raw_np.size // (num_rows * type_size)
+    raw_reshaped = raw_np.reshape(num_rows, blocks_per_row * type_size)
+    return dequantize(raw_reshaped, ggml_type)
+
+
+def random_packed_bytes(num_rows: int, type_size: int, blocks_per_row: int,
+                        rng: np.random.RandomState) -> bytes:
+    """Generate random valid packed blocks (any random bytes are valid)."""
+    total = num_rows * blocks_per_row * type_size
+    return rng.randint(0, 256, total, dtype=np.uint8).tobytes()
+
+
 # ── Q4_0 reference ──
 
 def pack_q4_0_blocks(values: np.ndarray) -> bytes:
-    """Pack float values into Q4_0 blocks.
-
-    Each block: half d (2B) + uint8_t qs[16] (16B) = 18B for 32 values.
-    Element layout (split, matching CUDA/Metal):
-      Elements 0..15 → low nibbles of qs[0..15]
-      Elements 16..31 → high nibbles of qs[0..15]
-    Dequantization: v = d * (nibble - 8)
-    """
+    """Pack float values into Q4_0 blocks (18B per 32 values)."""
     assert values.shape[-1] % 32 == 0
     flat = values.reshape(-1, 32)
     raw = bytearray()
@@ -35,52 +74,185 @@ def pack_q4_0_blocks(values: np.ndarray) -> bytes:
         amax = np.max(np.abs(block_vals))
         d = amax / 7.0 if amax > 0 else 1.0
         d_half = np.float16(d)
-
-        # Quantize all 32 values
         quantized = np.clip(np.round(block_vals / float(d_half)) + 8, 0, 15).astype(np.uint8)
-
         raw += struct.pack("<e", float(d_half))
-
-        # Pack: qs[i] = low_nibble(element i) | high_nibble(element i+16) << 4
         for i in range(16):
-            low = quantized[i]       # element i → low nibble
-            high = quantized[i + 16]  # element i+16 → high nibble
-            raw += struct.pack("B", (low & 0xF) | ((high & 0xF) << 4))
-
+            raw += struct.pack("B", (quantized[i] & 0xF) | ((quantized[i + 16] & 0xF) << 4))
     return bytes(raw)
 
 
 def ref_dequant_q4_0(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
-    """Reference Q4_0 dequantization (split nibble layout)."""
+    """Reference Q4_0 dequantization."""
     blocks_per_row = num_cols // 32
     output = np.zeros((num_rows, num_cols), dtype=np.float16)
-
     for row in range(num_rows):
         for b in range(blocks_per_row):
             offset = (row * blocks_per_row + b) * 18
             d = np.frombuffer(raw[offset:offset + 2], dtype=np.float16)[0]
             qs = np.frombuffer(raw[offset + 2:offset + 18], dtype=np.uint8)
+            for i in range(32):
+                nibble = (qs[i] & 0xF) if i < 16 else ((qs[i - 16] >> 4) & 0xF)
+                output[row, b * 32 + i] = np.float16(d) * np.float16(int(nibble) - 8)
+    return output
 
+
+# ── Q4_1 reference ──
+
+def pack_q4_1_blocks(values: np.ndarray) -> bytes:
+    """Pack float values into Q4_1 blocks (20B per 32 values).
+    value = d * nibble + m
+    """
+    assert values.shape[-1] % 32 == 0
+    flat = values.reshape(-1, 32)
+    raw = bytearray()
+    for block_vals in flat:
+        vmin = float(np.min(block_vals))
+        vmax = float(np.max(block_vals))
+        d = (vmax - vmin) / 15.0 if vmax > vmin else 1.0
+        m = vmin
+        d_half = np.float16(d)
+        m_half = np.float16(m)
+        quantized = np.clip(np.round((block_vals - float(m_half)) / float(d_half)), 0, 15).astype(np.uint8)
+        raw += struct.pack("<e", float(d_half))
+        raw += struct.pack("<e", float(m_half))
+        for i in range(16):
+            raw += struct.pack("B", (quantized[i] & 0xF) | ((quantized[i + 16] & 0xF) << 4))
+    return bytes(raw)
+
+
+def ref_dequant_q4_1(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
+    """Reference Q4_1 dequantization."""
+    blocks_per_row = num_cols // 32
+    output = np.zeros((num_rows, num_cols), dtype=np.float16)
+    for row in range(num_rows):
+        for b in range(blocks_per_row):
+            offset = (row * blocks_per_row + b) * 20
+            d = np.frombuffer(raw[offset:offset + 2], dtype=np.float16)[0]
+            m = np.frombuffer(raw[offset + 2:offset + 4], dtype=np.float16)[0]
+            qs = np.frombuffer(raw[offset + 4:offset + 20], dtype=np.uint8)
+            for i in range(32):
+                nibble = (qs[i] & 0xF) if i < 16 else ((qs[i - 16] >> 4) & 0xF)
+                output[row, b * 32 + i] = np.float16(d) * np.float16(nibble) + np.float16(m)
+    return output
+
+
+# ── Q5_0 reference ──
+
+def pack_q5_0_blocks(values: np.ndarray) -> bytes:
+    """Pack float values into Q5_0 blocks (22B per 32 values).
+    value = d * (5bit_val - 16)
+    """
+    assert values.shape[-1] % 32 == 0
+    flat = values.reshape(-1, 32)
+    raw = bytearray()
+    for block_vals in flat:
+        amax = np.max(np.abs(block_vals))
+        d = amax / 15.0 if amax > 0 else 1.0
+        d_half = np.float16(d)
+        quantized = np.clip(np.round(block_vals / float(d_half)) + 16, 0, 31).astype(np.uint8)
+        raw += struct.pack("<e", float(d_half))
+        # Build qh as uint32 bitmap of 5th bits
+        qh = 0
+        for i in range(16):
+            # Element i (low nibble side): 5th bit at position i
+            if quantized[i] & 0x10:
+                qh |= (1 << i)
+            # Element i+16 (high nibble side): 5th bit at position i+12
+            if quantized[i + 16] & 0x10:
+                qh |= (1 << (i + 12))
+        raw += struct.pack("<I", qh)
+        # qs[16]: low 4 bits packed as split nibbles
+        for i in range(16):
+            low = quantized[i] & 0xF
+            high = quantized[i + 16] & 0xF
+            raw += struct.pack("B", low | (high << 4))
+    return bytes(raw)
+
+
+def ref_dequant_q5_0(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
+    """Reference Q5_0 dequantization."""
+    blocks_per_row = num_cols // 32
+    output = np.zeros((num_rows, num_cols), dtype=np.float16)
+    for row in range(num_rows):
+        for b in range(blocks_per_row):
+            offset = (row * blocks_per_row + b) * 22
+            d = np.frombuffer(raw[offset:offset + 2], dtype=np.float16)[0]
+            qh = struct.unpack("<I", raw[offset + 2:offset + 6])[0]
+            qs = np.frombuffer(raw[offset + 6:offset + 22], dtype=np.uint8)
             for i in range(32):
                 if i < 16:
-                    nibble = qs[i] & 0xF        # low nibble
+                    nibble = qs[i] & 0xF
+                    high_bit = ((qh >> i) << 4) & 0x10
                 else:
-                    nibble = (qs[i - 16] >> 4) & 0xF  # high nibble
-                col = b * 32 + i
-                output[row, col] = np.float16(d) * np.float16(int(nibble) - 8)
+                    iqs = i - 16
+                    nibble = (qs[iqs] >> 4) & 0xF
+                    high_bit = ((qh >> (iqs + 12))) & 0x10
+                val = nibble | high_bit
+                output[row, b * 32 + i] = np.float16(d) * np.float16(int(val) - 16)
+    return output
 
+
+# ── Q5_1 reference ──
+
+def pack_q5_1_blocks(values: np.ndarray) -> bytes:
+    """Pack float values into Q5_1 blocks (24B per 32 values).
+    value = d * 5bit_val + m
+    """
+    assert values.shape[-1] % 32 == 0
+    flat = values.reshape(-1, 32)
+    raw = bytearray()
+    for block_vals in flat:
+        vmin = float(np.min(block_vals))
+        vmax = float(np.max(block_vals))
+        d = (vmax - vmin) / 31.0 if vmax > vmin else 1.0
+        m = vmin
+        d_half = np.float16(d)
+        m_half = np.float16(m)
+        quantized = np.clip(np.round((block_vals - float(m_half)) / float(d_half)), 0, 31).astype(np.uint8)
+        raw += struct.pack("<e", float(d_half))
+        raw += struct.pack("<e", float(m_half))
+        qh = 0
+        for i in range(16):
+            if quantized[i] & 0x10:
+                qh |= (1 << i)
+            if quantized[i + 16] & 0x10:
+                qh |= (1 << (i + 12))
+        raw += struct.pack("<I", qh)
+        for i in range(16):
+            low = quantized[i] & 0xF
+            high = quantized[i + 16] & 0xF
+            raw += struct.pack("B", low | (high << 4))
+    return bytes(raw)
+
+
+def ref_dequant_q5_1(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
+    """Reference Q5_1 dequantization."""
+    blocks_per_row = num_cols // 32
+    output = np.zeros((num_rows, num_cols), dtype=np.float16)
+    for row in range(num_rows):
+        for b in range(blocks_per_row):
+            offset = (row * blocks_per_row + b) * 24
+            d = np.frombuffer(raw[offset:offset + 2], dtype=np.float16)[0]
+            m = np.frombuffer(raw[offset + 2:offset + 4], dtype=np.float16)[0]
+            qh = struct.unpack("<I", raw[offset + 4:offset + 8])[0]
+            qs = np.frombuffer(raw[offset + 8:offset + 24], dtype=np.uint8)
+            for i in range(32):
+                if i < 16:
+                    nibble = qs[i] & 0xF
+                    high_bit = ((qh >> i) << 4) & 0x10
+                else:
+                    iqs = i - 16
+                    nibble = (qs[iqs] >> 4) & 0xF
+                    high_bit = ((qh >> (iqs + 12))) & 0x10
+                val = nibble | high_bit
+                output[row, b * 32 + i] = np.float16(d) * np.float16(val) + np.float16(m)
     return output
 
 
 # ── Q8_0 reference ──
 
 def pack_q8_0_blocks(values: np.ndarray) -> bytes:
-    """Pack float values into Q8_0 blocks.
-
-    Each block: half d (2B) + int8_t qs[32] (32B) = 34B for 32 values.
-    Quantization: qs[i] = clamp(round(v / d), -128, 127)
-    Dequantization: v = d * qs[i]
-    """
+    """Pack float values into Q8_0 blocks (34B per 32 values)."""
     assert values.shape[-1] % 32 == 0
     flat = values.reshape(-1, 32)
     raw = bytearray()
@@ -88,12 +260,9 @@ def pack_q8_0_blocks(values: np.ndarray) -> bytes:
         amax = np.max(np.abs(block_vals))
         d = amax / 127.0 if amax > 0 else 1.0
         d_half = np.float16(d)
-
         quantized = np.clip(np.round(block_vals / float(d_half)), -128, 127).astype(np.int8)
-
         raw += struct.pack("<e", float(d_half))
         raw += quantized.tobytes()
-
     return bytes(raw)
 
 
@@ -101,17 +270,13 @@ def ref_dequant_q8_0(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
     """Reference Q8_0 dequantization."""
     blocks_per_row = num_cols // 32
     output = np.zeros((num_rows, num_cols), dtype=np.float16)
-
     for row in range(num_rows):
         for b in range(blocks_per_row):
             offset = (row * blocks_per_row + b) * 34
             d = np.frombuffer(raw[offset:offset + 2], dtype=np.float16)[0]
             qs = np.frombuffer(raw[offset + 2:offset + 34], dtype=np.int8)
-
             for i in range(32):
-                col = b * 32 + i
-                output[row, col] = np.float16(d) * np.float16(int(qs[i]))
-
+                output[row, b * 32 + i] = np.float16(d) * np.float16(int(qs[i]))
     return output
 
 
@@ -129,104 +294,42 @@ def get_scale_min_k4_ref(j: int, scales: bytes) -> tuple[int, int]:
 
 
 def pack_q4_k_blocks(values: np.ndarray) -> bytes:
-    """Pack float values into Q4_K blocks.
-
-    Each block: half2 dm (4B) + uint8_t scales[12] (12B) + uint8_t qs[128] (128B) = 144B for 256 values.
-
-    The 256 values are organized as 4 pairs of sub-blocks (il=0..3).
-    Each pair has 64 values. Within a pair:
-      - First 32 values use scale/min from get_scale_min_k4(is+0) and low nibble
-      - Next 32 values use scale/min from get_scale_min_k4(is+1) and high nibble
-    """
+    """Pack float values into Q4_K blocks (144B per 256 values)."""
     assert values.shape[-1] % 256 == 0
     flat = values.reshape(-1, 256)
     raw = bytearray()
-
     for block_vals in flat:
-        # For simplicity, use uniform quantization per sub-block
-        # Compute per-sub-block scale and min
-        sub_scales = []
-        sub_mins = []
-        quantized_nibbles = np.zeros(256, dtype=np.uint8)
-
-        for il in range(4):
-            is_idx = 2 * il
-
-            # Sub-block 0 (low nibble): values at indices [64*il .. 64*il+31]
-            sb0 = block_vals[64 * il:64 * il + 32]
-            sb0_min = float(np.min(sb0))
-            sb0_max = float(np.max(sb0))
-            sb0_range = sb0_max - sb0_min
-            sc0 = sb0_range / 15.0 if sb0_range > 0 else 1.0
-            mn0 = sb0_min / sc0 if sc0 > 0 else 0.0
-            # We want: value = dall * sc0 * nibble - dmin * mn0
-            # For simplicity in testing, set sc, mn as integers 0..63
-
-            # Sub-block 1 (high nibble): values at indices [64*il+32 .. 64*il+63]
-            sb1 = block_vals[64 * il + 32:64 * il + 64]
-            sb1_min = float(np.min(sb1))
-            sb1_max = float(np.max(sb1))
-            sb1_range = sb1_max - sb1_min
-            sc1 = sb1_range / 15.0 if sb1_range > 0 else 1.0
-            mn1 = sb1_min / sc1 if sc1 > 0 else 0.0
-
-            sub_scales.append((sc0, mn0, sc1, mn1))
-
-        # For testing: use dall=1, dmin=0, sc=1, mn=0 → value = nibble
-        # This means we just store the nibble values directly
-
-        # Actually, let's do a proper pack with known dall, dmin, scales
-        # Use dall = 0.1, dmin = 0.05, all sub-block sc = 1, mn = 0
         dall = np.float16(0.1)
-        dmin = np.float16(0.0)  # simpler: no min offset
-
-        # Build scales[12] with sc=1, mn=0 for all sub-blocks
+        dmin = np.float16(0.0)
         scales_bytes = bytearray(12)
         for j in range(8):
-            sc_val = 1
-            mn_val = 0
+            sc_val, mn_val = 1, 0
             if j < 4:
                 scales_bytes[j] = (scales_bytes[j] & ~63) | (sc_val & 63)
                 scales_bytes[j + 4] = (scales_bytes[j + 4] & ~63) | (mn_val & 63)
             else:
-                # Encode sc in lower 4 bits of scales[j+4], upper 2 bits in scales[j-4]
                 scales_bytes[j + 4] = (scales_bytes[j + 4] & 0xF0) | (sc_val & 0xF)
                 scales_bytes[j - 4] = (scales_bytes[j - 4] & 0x3F) | (((sc_val >> 4) & 3) << 6)
-                # Encode mn in upper 4 bits of scales[j+4], upper 2 bits in scales[j]
                 scales_bytes[j + 4] = (scales_bytes[j + 4] & 0x0F) | ((mn_val & 0xF) << 4)
                 scales_bytes[j] = (scales_bytes[j] & 0x3F) | (((mn_val >> 4) & 3) << 6)
-
-        # Quantize values: value = dall * sc * nibble - dmin * mn
-        # With sc=1, mn=0: value = dall * nibble
-        # So nibble = round(value / dall), clamped to [0, 15]
         dall_f = float(dall)
+        quantized_nibbles = np.zeros(256, dtype=np.uint8)
         for il in range(4):
             for pos in range(32):
-                # Low nibble → sub-block 2*il
                 val = block_vals[64 * il + pos]
-                nib = int(np.clip(np.round(val / dall_f), 0, 15))
-                quantized_nibbles[64 * il + pos] = nib
+                quantized_nibbles[64 * il + pos] = int(np.clip(np.round(val / dall_f), 0, 15))
             for pos in range(32):
-                # High nibble → sub-block 2*il+1
                 val = block_vals[64 * il + 32 + pos]
-                nib = int(np.clip(np.round(val / dall_f), 0, 15))
-                quantized_nibbles[64 * il + 32 + pos] = nib
-
-        # Pack qs[128]: each byte = low_nibble | (high_nibble << 4)
-        # Byte at qs[32*il + pos] = low_nibble(64*il+pos) | high_nibble(64*il+32+pos) << 4
+                quantized_nibbles[64 * il + 32 + pos] = int(np.clip(np.round(val / dall_f), 0, 15))
         qs = bytearray(128)
         for il in range(4):
             for pos in range(32):
-                low_nib = quantized_nibbles[64 * il + pos]
-                high_nib = quantized_nibbles[64 * il + 32 + pos]
-                qs[32 * il + pos] = (low_nib & 0xF) | ((high_nib & 0xF) << 4)
-
-        # Pack block: half2 dm (dall, dmin) + scales[12] + qs[128]
+                qs[32 * il + pos] = (quantized_nibbles[64 * il + pos] & 0xF) | \
+                                    ((quantized_nibbles[64 * il + 32 + pos] & 0xF) << 4)
         raw += struct.pack("<e", float(dall))
         raw += struct.pack("<e", float(dmin))
         raw += bytes(scales_bytes)
         raw += bytes(qs)
-
     return bytes(raw)
 
 
@@ -234,276 +337,291 @@ def ref_dequant_q4_k(raw: bytes, num_rows: int, num_cols: int) -> np.ndarray:
     """Reference Q4_K dequantization."""
     blocks_per_row = num_cols // 256
     output = np.zeros((num_rows, num_cols), dtype=np.float16)
-
     for row in range(num_rows):
         for b in range(blocks_per_row):
             offset = (row * blocks_per_row + b) * 144
-
             dall = np.frombuffer(raw[offset:offset + 2], dtype=np.float16)[0]
             dmin = np.frombuffer(raw[offset + 2:offset + 4], dtype=np.float16)[0]
             scales = raw[offset + 4:offset + 16]
             qs = raw[offset + 16:offset + 144]
-
             for il in range(4):
                 is_idx = 2 * il
-                sc0, mn0 = get_scale_min_k4_ref(is_idx + 0, scales)
+                sc0, mn0 = get_scale_min_k4_ref(is_idx, scales)
                 sc1, mn1 = get_scale_min_k4_ref(is_idx + 1, scales)
-
                 d1 = np.float16(dall) * np.float16(sc0)
                 m1 = np.float16(dmin) * np.float16(mn0)
                 d2 = np.float16(dall) * np.float16(sc1)
                 m2 = np.float16(dmin) * np.float16(mn1)
-
                 for pos in range(32):
                     qbyte = qs[32 * il + pos]
-                    # Low nibble → sub-block is+0, output at 64*il + pos
-                    low_nib = qbyte & 0xF
-                    col0 = b * 256 + 64 * il + pos
-                    output[row, col0] = np.float16(d1) * np.float16(low_nib) - np.float16(m1)
-
-                    # High nibble → sub-block is+1, output at 64*il + 32 + pos
-                    high_nib = (qbyte >> 4) & 0xF
-                    col1 = b * 256 + 64 * il + 32 + pos
-                    output[row, col1] = np.float16(d2) * np.float16(high_nib) - np.float16(m2)
-
+                    output[row, b * 256 + 64 * il + pos] = \
+                        np.float16(d1) * np.float16(qbyte & 0xF) - np.float16(m1)
+                    output[row, b * 256 + 64 * il + 32 + pos] = \
+                        np.float16(d2) * np.float16((qbyte >> 4) & 0xF) - np.float16(m2)
     return output
 
 
-# ── Tests ──
+# ══════════════════════════════════════════════════════════
+# Tests: Phase 1 types (Q4_0, Q8_0, Q4_K)
+# ══════════════════════════════════════════════════════════
 
 @pytest.mark.kernels_ci
 class TestQ4_0Dequant:
-
     def test_basic_identity(self):
-        """Scale=1 with values in [-7,7] range should produce d*(nibble-8)."""
         device = get_device()
-        if device.type == "cpu":
-            pytest.skip("Metal kernel requires MPS device")
-
+        skip_if_no_mps()
         import dequant_gguf
-
-        num_rows, num_cols = 2, 64  # 2 rows, 2 blocks of 32 each
-        # Create values that quantize cleanly: d=1.0, values = -7..7 repeating
+        num_rows, num_cols = 2, 64
         values = np.tile(np.arange(-7, 9, dtype=np.float32), num_rows * num_cols // 16)
         values = values[:num_rows * num_cols].reshape(num_rows, num_cols)
-
         raw = pack_q4_0_blocks(values)
         expected = ref_dequant_q4_0(raw, num_rows, num_cols)
-
-        W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
-                         dtype=torch.int8, device=device)
-        W = W.reshape(num_rows, -1)
-
-        result = dequant_gguf.dequantize_gguf(W, 2, num_rows, num_cols)
-        result_cpu = result.cpu().to(torch.float32).numpy()
-        expected_f32 = expected.astype(np.float32)
-
-        np.testing.assert_allclose(result_cpu, expected_f32, atol=0.01, rtol=0.01)
+        result = metal_dequant(raw, 2, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.01, rtol=0.01)
 
     def test_random_values(self):
-        """Random values should match reference."""
-        device = get_device()
-        if device.type == "cpu":
-            pytest.skip("Metal kernel requires MPS device")
-
-        import dequant_gguf
-
+        skip_if_no_mps()
         num_rows, num_cols = 4, 128
-        rng = np.random.RandomState(42)
-        values = rng.randn(num_rows, num_cols).astype(np.float32) * 2.0
-
+        values = np.random.RandomState(42).randn(num_rows, num_cols).astype(np.float32) * 2.0
         raw = pack_q4_0_blocks(values)
         expected = ref_dequant_q4_0(raw, num_rows, num_cols)
-
-        W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
-                         dtype=torch.int8, device=device)
-        W = W.reshape(num_rows, -1)
-
-        result = dequant_gguf.dequantize_gguf(W, 2, num_rows, num_cols)
-        result_cpu = result.cpu().to(torch.float32).numpy()
-        expected_f32 = expected.astype(np.float32)
-
-        np.testing.assert_allclose(result_cpu, expected_f32, atol=0.01, rtol=0.01)
+        result = metal_dequant(raw, 2, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.01, rtol=0.01)
 
 
 @pytest.mark.kernels_ci
 class TestQ8_0Dequant:
-
     def test_basic_identity(self):
-        """Simple values should dequantize correctly."""
-        device = get_device()
-        if device.type == "cpu":
-            pytest.skip("Metal kernel requires MPS device")
-
-        import dequant_gguf
-
+        skip_if_no_mps()
         num_rows, num_cols = 2, 64
         values = np.tile(np.arange(-10, 22, dtype=np.float32), num_rows * num_cols // 32)
         values = values[:num_rows * num_cols].reshape(num_rows, num_cols)
-
         raw = pack_q8_0_blocks(values)
         expected = ref_dequant_q8_0(raw, num_rows, num_cols)
-
-        W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
-                         dtype=torch.int8, device=device)
-        W = W.reshape(num_rows, -1)
-
-        result = dequant_gguf.dequantize_gguf(W, 8, num_rows, num_cols)
-        result_cpu = result.cpu().to(torch.float32).numpy()
-        expected_f32 = expected.astype(np.float32)
-
-        np.testing.assert_allclose(result_cpu, expected_f32, atol=0.01, rtol=0.01)
+        result = metal_dequant(raw, 8, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.01, rtol=0.01)
 
     def test_random_values(self):
-        """Random values should match reference."""
-        device = get_device()
-        if device.type == "cpu":
-            pytest.skip("Metal kernel requires MPS device")
-
-        import dequant_gguf
-
+        skip_if_no_mps()
         num_rows, num_cols = 4, 128
-        rng = np.random.RandomState(123)
-        values = rng.randn(num_rows, num_cols).astype(np.float32) * 5.0
-
+        values = np.random.RandomState(123).randn(num_rows, num_cols).astype(np.float32) * 5.0
         raw = pack_q8_0_blocks(values)
         expected = ref_dequant_q8_0(raw, num_rows, num_cols)
-
-        W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
-                         dtype=torch.int8, device=device)
-        W = W.reshape(num_rows, -1)
-
-        result = dequant_gguf.dequantize_gguf(W, 8, num_rows, num_cols)
-        result_cpu = result.cpu().to(torch.float32).numpy()
-        expected_f32 = expected.astype(np.float32)
-
-        np.testing.assert_allclose(result_cpu, expected_f32, atol=0.01, rtol=0.01)
+        result = metal_dequant(raw, 8, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.01, rtol=0.01)
 
 
 @pytest.mark.kernels_ci
 class TestQ4_KDequant:
-
     def test_basic_identity(self):
-        """Simple values with dall=0.1, dmin=0, sc=1, mn=0."""
-        device = get_device()
-        if device.type == "cpu":
-            pytest.skip("Metal kernel requires MPS device")
-
-        import dequant_gguf
-
+        skip_if_no_mps()
         num_rows, num_cols = 1, 256
-        # Values that are multiples of 0.1 (dall), range [0, 1.5]
         values = (np.arange(256, dtype=np.float32) % 16) * 0.1
         values = values.reshape(num_rows, num_cols)
-
         raw = pack_q4_k_blocks(values)
         expected = ref_dequant_q4_k(raw, num_rows, num_cols)
-
-        W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
-                         dtype=torch.int8, device=device)
-        W = W.reshape(num_rows, -1)
-
-        result = dequant_gguf.dequantize_gguf(W, 12, num_rows, num_cols)
-        result_cpu = result.cpu().to(torch.float32).numpy()
-        expected_f32 = expected.astype(np.float32)
-
-        np.testing.assert_allclose(result_cpu, expected_f32, atol=0.02, rtol=0.02)
+        result = metal_dequant(raw, 12, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.02, rtol=0.02)
 
     def test_larger_matrix(self):
-        """Multi-row Q4_K dequantization."""
-        device = get_device()
-        if device.type == "cpu":
-            pytest.skip("Metal kernel requires MPS device")
-
-        import dequant_gguf
-
-        num_rows, num_cols = 4, 512  # 4 rows, 2 blocks per row
-        rng = np.random.RandomState(99)
-        # Keep values in [0, 1.5] range for our simple pack function
-        values = rng.uniform(0, 1.5, (num_rows, num_cols)).astype(np.float32)
-
+        skip_if_no_mps()
+        num_rows, num_cols = 4, 512
+        values = np.random.RandomState(99).uniform(0, 1.5, (num_rows, num_cols)).astype(np.float32)
         raw = pack_q4_k_blocks(values)
         expected = ref_dequant_q4_k(raw, num_rows, num_cols)
+        result = metal_dequant(raw, 12, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.02, rtol=0.02)
 
-        W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
-                         dtype=torch.int8, device=device)
-        W = W.reshape(num_rows, -1)
 
-        result = dequant_gguf.dequantize_gguf(W, 12, num_rows, num_cols)
-        result_cpu = result.cpu().to(torch.float32).numpy()
-        expected_f32 = expected.astype(np.float32)
+# ══════════════════════════════════════════════════════════
+# Tests: Phase 2 simple types (Q4_1, Q5_0, Q5_1)
+# ══════════════════════════════════════════════════════════
 
-        np.testing.assert_allclose(result_cpu, expected_f32, atol=0.02, rtol=0.02)
+@pytest.mark.kernels_ci
+class TestQ4_1Dequant:
+    def test_basic(self):
+        skip_if_no_mps()
+        num_rows, num_cols = 2, 64
+        values = np.random.RandomState(10).uniform(0, 5, (num_rows, num_cols)).astype(np.float32)
+        raw = pack_q4_1_blocks(values)
+        expected = ref_dequant_q4_1(raw, num_rows, num_cols)
+        result = metal_dequant(raw, 3, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
 
+    def test_random(self):
+        skip_if_no_mps()
+        num_rows, num_cols = 4, 128
+        values = np.random.RandomState(20).uniform(-3, 3, (num_rows, num_cols)).astype(np.float32)
+        raw = pack_q4_1_blocks(values)
+        expected = ref_dequant_q4_1(raw, num_rows, num_cols)
+        result = metal_dequant(raw, 3, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
+
+
+@pytest.mark.kernels_ci
+class TestQ5_0Dequant:
+    def test_basic(self):
+        skip_if_no_mps()
+        num_rows, num_cols = 2, 64
+        values = np.random.RandomState(30).randn(num_rows, num_cols).astype(np.float32) * 2.0
+        raw = pack_q5_0_blocks(values)
+        expected = ref_dequant_q5_0(raw, num_rows, num_cols)
+        result = metal_dequant(raw, 6, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
+
+    def test_random(self):
+        skip_if_no_mps()
+        num_rows, num_cols = 4, 128
+        values = np.random.RandomState(40).randn(num_rows, num_cols).astype(np.float32) * 3.0
+        raw = pack_q5_0_blocks(values)
+        expected = ref_dequant_q5_0(raw, num_rows, num_cols)
+        result = metal_dequant(raw, 6, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
+
+
+@pytest.mark.kernels_ci
+class TestQ5_1Dequant:
+    def test_basic(self):
+        skip_if_no_mps()
+        num_rows, num_cols = 2, 64
+        values = np.random.RandomState(50).uniform(0, 5, (num_rows, num_cols)).astype(np.float32)
+        raw = pack_q5_1_blocks(values)
+        expected = ref_dequant_q5_1(raw, num_rows, num_cols)
+        result = metal_dequant(raw, 7, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
+
+    def test_random(self):
+        skip_if_no_mps()
+        num_rows, num_cols = 4, 128
+        values = np.random.RandomState(60).uniform(-5, 5, (num_rows, num_cols)).astype(np.float32)
+        raw = pack_q5_1_blocks(values)
+        expected = ref_dequant_q5_1(raw, num_rows, num_cols)
+        result = metal_dequant(raw, 7, num_rows, num_cols)
+        np.testing.assert_allclose(result, expected.astype(np.float32), atol=0.05, rtol=0.05)
+
+
+# ══════════════════════════════════════════════════════════
+# Tests: Phase 2 K-quant types via gguf library comparison
+# For K-quant types, comparing Metal kernel against gguf library
+# reference is more reliable than writing complex pack functions.
+# Random bytes are valid packed blocks for any GGUF type.
+# ══════════════════════════════════════════════════════════
 
 @pytest.mark.kernels_ci
 class TestGGUFDequantAgainstGGUFLib:
     """Compare Metal kernel output against the gguf Python library's dequantize."""
 
     def test_q4_0_vs_gguf_lib(self):
-        """Q4_0: Metal vs gguf.dequantize reference."""
-        device = get_device()
-        if device.type == "cpu":
-            pytest.skip("Metal kernel requires MPS device")
-
-        try:
-            from gguf import GGMLQuantizationType, dequantize
-        except ImportError:
-            pytest.skip("gguf library not installed")
-
-        import dequant_gguf
-
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
         num_rows, num_cols = 4, 128
-        rng = np.random.RandomState(77)
-        values = rng.randn(num_rows, num_cols).astype(np.float32)
+        raw = pack_q4_0_blocks(np.random.RandomState(77).randn(num_rows, num_cols).astype(np.float32))
+        result = metal_dequant(raw, 2, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q4_0, num_rows, 18)
+        np.testing.assert_allclose(result, ref, atol=0.01, rtol=0.01)
 
-        raw = pack_q4_0_blocks(values)
-        raw_np = np.frombuffer(raw, dtype=np.uint8)
+    def test_q4_1_vs_gguf_lib(self):
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
+        num_rows, num_cols = 4, 128
+        raw = pack_q4_1_blocks(np.random.RandomState(78).uniform(-3, 3, (num_rows, num_cols)).astype(np.float32))
+        result = metal_dequant(raw, 3, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q4_1, num_rows, 20)
+        np.testing.assert_allclose(result, ref, atol=0.05, rtol=0.05)
 
-        # gguf library reference
-        blocks_per_row = num_cols // 32
-        type_size = 18
-        raw_reshaped = raw_np.reshape(num_rows, blocks_per_row * type_size)
-        ref = dequantize(raw_reshaped, GGMLQuantizationType.Q4_0)
+    def test_q5_0_vs_gguf_lib(self):
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
+        num_rows, num_cols = 4, 128
+        raw = pack_q5_0_blocks(np.random.RandomState(79).randn(num_rows, num_cols).astype(np.float32) * 2)
+        result = metal_dequant(raw, 6, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q5_0, num_rows, 22)
+        np.testing.assert_allclose(result, ref, atol=0.05, rtol=0.05)
 
-        # Metal kernel
-        W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
-                         dtype=torch.int8, device=device)
-        W = W.reshape(num_rows, -1)
-        result = dequant_gguf.dequantize_gguf(W, 2, num_rows, num_cols)
-        result_cpu = result.cpu().to(torch.float32).numpy()
-
-        np.testing.assert_allclose(result_cpu, ref, atol=0.01, rtol=0.01)
+    def test_q5_1_vs_gguf_lib(self):
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
+        num_rows, num_cols = 4, 128
+        raw = pack_q5_1_blocks(np.random.RandomState(80).uniform(-3, 3, (num_rows, num_cols)).astype(np.float32))
+        result = metal_dequant(raw, 7, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q5_1, num_rows, 24)
+        np.testing.assert_allclose(result, ref, atol=0.05, rtol=0.05)
 
     def test_q8_0_vs_gguf_lib(self):
-        """Q8_0: Metal vs gguf.dequantize reference."""
-        device = get_device()
-        if device.type == "cpu":
-            pytest.skip("Metal kernel requires MPS device")
-
-        try:
-            from gguf import GGMLQuantizationType, dequantize
-        except ImportError:
-            pytest.skip("gguf library not installed")
-
-        import dequant_gguf
-
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
         num_rows, num_cols = 4, 128
-        rng = np.random.RandomState(88)
-        values = rng.randn(num_rows, num_cols).astype(np.float32) * 3.0
+        raw = pack_q8_0_blocks(np.random.RandomState(88).randn(num_rows, num_cols).astype(np.float32) * 3)
+        result = metal_dequant(raw, 8, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q8_0, num_rows, 34)
+        np.testing.assert_allclose(result, ref, atol=0.01, rtol=0.01)
 
-        raw = pack_q8_0_blocks(values)
-        raw_np = np.frombuffer(raw, dtype=np.uint8)
+    def test_q2_k_vs_gguf_lib(self):
+        """Q2_K: Metal vs gguf lib with random packed bytes."""
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
+        num_rows = 4
+        blocks_per_row = 2
+        num_cols = blocks_per_row * 256
+        rng = np.random.RandomState(100)
+        raw = random_packed_bytes(num_rows, 84, blocks_per_row, rng)
+        result = metal_dequant(raw, 10, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q2_K, num_rows, 84)
+        np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
+                                   atol=0.1, rtol=0.1)
 
-        blocks_per_row = num_cols // 32
-        type_size = 34
-        raw_reshaped = raw_np.reshape(num_rows, blocks_per_row * type_size)
-        ref = dequantize(raw_reshaped, GGMLQuantizationType.Q8_0)
+    def test_q3_k_vs_gguf_lib(self):
+        """Q3_K: Metal vs gguf lib with random packed bytes."""
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
+        num_rows = 4
+        blocks_per_row = 2
+        num_cols = blocks_per_row * 256
+        rng = np.random.RandomState(110)
+        raw = random_packed_bytes(num_rows, 110, blocks_per_row, rng)
+        result = metal_dequant(raw, 11, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q3_K, num_rows, 110)
+        np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
+                                   atol=0.1, rtol=0.1)
 
-        W = torch.tensor(np.frombuffer(raw, dtype=np.int8).copy(),
-                         dtype=torch.int8, device=device)
-        W = W.reshape(num_rows, -1)
-        result = dequant_gguf.dequantize_gguf(W, 8, num_rows, num_cols)
-        result_cpu = result.cpu().to(torch.float32).numpy()
+    def test_q4_k_vs_gguf_lib(self):
+        """Q4_K: Metal vs gguf lib with random packed bytes."""
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
+        num_rows = 4
+        blocks_per_row = 2
+        num_cols = blocks_per_row * 256
+        rng = np.random.RandomState(120)
+        raw = random_packed_bytes(num_rows, 144, blocks_per_row, rng)
+        result = metal_dequant(raw, 12, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q4_K, num_rows, 144)
+        np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
+                                   atol=0.1, rtol=0.1)
 
-        np.testing.assert_allclose(result_cpu, ref, atol=0.01, rtol=0.01)
+    def test_q5_k_vs_gguf_lib(self):
+        """Q5_K: Metal vs gguf lib with random packed bytes."""
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
+        num_rows = 4
+        blocks_per_row = 2
+        num_cols = blocks_per_row * 256
+        rng = np.random.RandomState(130)
+        raw = random_packed_bytes(num_rows, 176, blocks_per_row, rng)
+        result = metal_dequant(raw, 13, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q5_K, num_rows, 176)
+        np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
+                                   atol=0.1, rtol=0.1)
+
+    def test_q6_k_vs_gguf_lib(self):
+        """Q6_K: Metal vs gguf lib with random packed bytes."""
+        skip_if_no_mps()
+        GGMLType, _ = import_gguf_lib()
+        num_rows = 4
+        blocks_per_row = 2
+        num_cols = blocks_per_row * 256
+        rng = np.random.RandomState(140)
+        raw = random_packed_bytes(num_rows, 210, blocks_per_row, rng)
+        result = metal_dequant(raw, 14, num_rows, num_cols)
+        ref = gguf_lib_dequant(raw, GGMLType.Q6_K, num_rows, 210)
+        np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
+                                   atol=0.1, rtol=0.1)

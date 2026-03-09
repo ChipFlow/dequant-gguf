@@ -46,8 +46,15 @@ static id<MTLComputePipelineState> getPipelineState(id<MTLDevice> device,
 static NSString *kernelNameForType(int64_t quant_type) {
   switch (quant_type) {
     case 2:  return @"dequantize_q4_0";
+    case 3:  return @"dequantize_q4_1";
+    case 6:  return @"dequantize_q5_0";
+    case 7:  return @"dequantize_q5_1";
     case 8:  return @"dequantize_q8_0";
+    case 10: return @"dequantize_q2_k";
+    case 11: return @"dequantize_q3_k";
     case 12: return @"dequantize_q4_k";
+    case 13: return @"dequantize_q5_k";
+    case 14: return @"dequantize_q6_k";
     default: return nil;
   }
 }
