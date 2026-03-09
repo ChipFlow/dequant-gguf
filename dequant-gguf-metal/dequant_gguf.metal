@@ -110,6 +110,7 @@ kernel void dequantize_q4_1(
 // Q5_0: block_q5_0 { half d; uint8_t qh[4]; uint8_t qs[16]; }
 // 5-bit: 4 bits from qs nibbles + 1 bit from qh bitmap
 // Split layout: elements 0..15 = low nibbles, 16..31 = high nibbles
+// qh is a 32-bit bitmap: bit e = 5th bit of element e
 // value = d * (5bit_value - 16)
 // ══════════════════════════════════════════════════════════
 kernel void dequantize_q5_0(
@@ -123,25 +124,23 @@ kernel void dequantize_q5_0(
 
     half d = *((device const half *)block);
 
-    // qh[4] at offset 2, read as uint32
-    uint qh = *((device const uint *)(block + 2));
+    // qh[4] at offset 2: reconstruct uint32 from bytes to avoid alignment issues
+    uint qh = uint(block[2]) | (uint(block[3]) << 8) |
+              (uint(block[4]) << 16) | (uint(block[5]) << 24);
 
     // qs[16] at offset 6
     device const uchar *qs = block + 6;
 
+    // Extract 4-bit nibble from qs (split layout)
     uint nibble;
-    uint high_bit;
     if (elem_in_block < 16) {
-        // Low nibble side: element iqs (0..15)
-        uint iqs = elem_in_block;
-        nibble = qs[iqs] & 0xF;
-        high_bit = ((qh >> iqs) << 4) & 0x10;
+        nibble = qs[elem_in_block] & 0xF;
     } else {
-        // High nibble side: element iqs+16
-        uint iqs = elem_in_block - 16;
-        nibble = (qs[iqs] >> 4) & 0xF;
-        high_bit = ((qh >> (iqs + 12))) & 0x10;
+        nibble = (qs[elem_in_block - 16] >> 4) & 0xF;
     }
+
+    // 5th bit from qh: bit at position elem_in_block
+    uint high_bit = ((qh >> elem_in_block) & 1u) << 4;
 
     uint val = nibble | high_bit;
     output[gid] = d * (half(val) - half(16));
@@ -164,23 +163,23 @@ kernel void dequantize_q5_1(
     half d = *((device const half *)(block + 0));
     half m = *((device const half *)(block + 2));
 
-    // qh[4] at offset 4, read as uint32
-    uint qh = *((device const uint *)(block + 4));
+    // qh[4] at offset 4: reconstruct uint32 from bytes to avoid alignment issues
+    uint qh = uint(block[4]) | (uint(block[5]) << 8) |
+              (uint(block[6]) << 16) | (uint(block[7]) << 24);
 
     // qs[16] at offset 8
     device const uchar *qs = block + 8;
 
+    // Extract 4-bit nibble from qs (split layout)
     uint nibble;
-    uint high_bit;
     if (elem_in_block < 16) {
-        uint iqs = elem_in_block;
-        nibble = qs[iqs] & 0xF;
-        high_bit = ((qh >> iqs) << 4) & 0x10;
+        nibble = qs[elem_in_block] & 0xF;
     } else {
-        uint iqs = elem_in_block - 16;
-        nibble = (qs[iqs] >> 4) & 0xF;
-        high_bit = ((qh >> (iqs + 12))) & 0x10;
+        nibble = (qs[elem_in_block - 16] >> 4) & 0xF;
     }
+
+    // 5th bit from qh: bit at position elem_in_block
+    uint high_bit = ((qh >> elem_in_block) & 1u) << 4;
 
     uint val = nibble | high_bit;
     output[gid] = d * half(val) + m;

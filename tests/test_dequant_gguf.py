@@ -63,6 +63,29 @@ def random_packed_bytes(num_rows: int, type_size: int, blocks_per_row: int,
     return rng.randint(0, 256, total, dtype=np.uint8).tobytes()
 
 
+def random_k_quant_bytes(num_rows: int, type_size: int, blocks_per_row: int,
+                         rng: np.random.RandomState,
+                         half_offsets: list) -> bytes:
+    """Generate random K-quant blocks with valid half-precision scale values.
+
+    Random bytes can produce NaN/inf in half fields, causing Metal (half math)
+    and gguf library (float32 math) to diverge. This patches scale fields with
+    small valid half values.
+    """
+    total = num_rows * blocks_per_row * type_size
+    arr = rng.randint(0, 256, total, dtype=np.uint8)
+    valid_halfs = np.array([0.5, -0.5, 1.0, -1.0, 0.25, -0.25, 2.0, -2.0],
+                           dtype=np.float16)
+    for row in range(num_rows):
+        for blk in range(blocks_per_row):
+            base = (row * blocks_per_row + blk) * type_size
+            for off in half_offsets:
+                val = valid_halfs[rng.randint(0, len(valid_halfs))]
+                arr[base + off:base + off + 2] = np.frombuffer(
+                    val.tobytes(), dtype=np.uint8)
+    return arr.tobytes()
+
+
 # ── Q4_0 reference ──
 
 def pack_q4_0_blocks(values: np.ndarray) -> bytes:
@@ -157,9 +180,10 @@ def pack_q5_0_blocks(values: np.ndarray) -> bytes:
             # Element i (low nibble side): 5th bit at position i
             if quantized[i] & 0x10:
                 qh |= (1 << i)
-            # Element i+16 (high nibble side): 5th bit at position i+12
+            # Element i+16 (high nibble side): 5th bit at position i+16
+            # Extraction: ((qh >> (iqs+12)) & 0x10) reads bit (iqs+16)
             if quantized[i + 16] & 0x10:
-                qh |= (1 << (i + 12))
+                qh |= (1 << (i + 16))
         raw += struct.pack("<I", qh)
         # qs[16]: low 4 bits packed as split nibbles
         for i in range(16):
@@ -216,7 +240,7 @@ def pack_q5_1_blocks(values: np.ndarray) -> bytes:
             if quantized[i] & 0x10:
                 qh |= (1 << i)
             if quantized[i + 16] & 0x10:
-                qh |= (1 << (i + 12))
+                qh |= (1 << (i + 16))
         raw += struct.pack("<I", qh)
         for i in range(16):
             low = quantized[i] & 0xF
@@ -564,7 +588,8 @@ class TestGGUFDequantAgainstGGUFLib:
         blocks_per_row = 2
         num_cols = blocks_per_row * 256
         rng = np.random.RandomState(100)
-        raw = random_packed_bytes(num_rows, 84, blocks_per_row, rng)
+        raw = random_k_quant_bytes(num_rows, 84, blocks_per_row, rng,
+                                   half_offsets=[80, 82])
         result = metal_dequant(raw, 10, num_rows, num_cols)
         ref = gguf_lib_dequant(raw, GGMLType.Q2_K, num_rows, 84)
         np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
@@ -578,7 +603,8 @@ class TestGGUFDequantAgainstGGUFLib:
         blocks_per_row = 2
         num_cols = blocks_per_row * 256
         rng = np.random.RandomState(110)
-        raw = random_packed_bytes(num_rows, 110, blocks_per_row, rng)
+        raw = random_k_quant_bytes(num_rows, 110, blocks_per_row, rng,
+                                   half_offsets=[108])
         result = metal_dequant(raw, 11, num_rows, num_cols)
         ref = gguf_lib_dequant(raw, GGMLType.Q3_K, num_rows, 110)
         np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
@@ -592,7 +618,8 @@ class TestGGUFDequantAgainstGGUFLib:
         blocks_per_row = 2
         num_cols = blocks_per_row * 256
         rng = np.random.RandomState(120)
-        raw = random_packed_bytes(num_rows, 144, blocks_per_row, rng)
+        raw = random_k_quant_bytes(num_rows, 144, blocks_per_row, rng,
+                                   half_offsets=[0, 2])
         result = metal_dequant(raw, 12, num_rows, num_cols)
         ref = gguf_lib_dequant(raw, GGMLType.Q4_K, num_rows, 144)
         np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
@@ -606,7 +633,8 @@ class TestGGUFDequantAgainstGGUFLib:
         blocks_per_row = 2
         num_cols = blocks_per_row * 256
         rng = np.random.RandomState(130)
-        raw = random_packed_bytes(num_rows, 176, blocks_per_row, rng)
+        raw = random_k_quant_bytes(num_rows, 176, blocks_per_row, rng,
+                                   half_offsets=[0, 2])
         result = metal_dequant(raw, 13, num_rows, num_cols)
         ref = gguf_lib_dequant(raw, GGMLType.Q5_K, num_rows, 176)
         np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
@@ -620,7 +648,8 @@ class TestGGUFDequantAgainstGGUFLib:
         blocks_per_row = 2
         num_cols = blocks_per_row * 256
         rng = np.random.RandomState(140)
-        raw = random_packed_bytes(num_rows, 210, blocks_per_row, rng)
+        raw = random_k_quant_bytes(num_rows, 210, blocks_per_row, rng,
+                                   half_offsets=[208])
         result = metal_dequant(raw, 14, num_rows, num_cols)
         ref = gguf_lib_dequant(raw, GGMLType.Q6_K, num_rows, 210)
         np.testing.assert_allclose(result, ref.reshape(num_rows, num_cols),
